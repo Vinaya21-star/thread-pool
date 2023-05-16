@@ -28,9 +28,12 @@ FetchContent_MakeAvailable(googletest)
 enable_testing()
 find_package(Threads REQUIRED)
 
+add_library(thread_pool src/thread_pool.cpp)
+target_include_directories(thread_pool PUBLIC include)
+target_link_libraries(thread_pool PUBLIC Threads::Threads)
+
 add_executable(tests tests/thread_pool_test.cpp)
-target_include_directories(tests PRIVATE include)
-target_link_libraries(tests PRIVATE GTest::gtest_main Threads::Threads)
+target_link_libraries(tests PRIVATE thread_pool GTest::gtest_main)
 
 include(GoogleTest)
 # A deadlock would otherwise hang the test run forever.
