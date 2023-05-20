@@ -16,19 +16,25 @@ class ThreadPool {
   // joined and the std::system_error is passed on.
   explicit ThreadPool(std::size_t threads);
 
-  // Finishes every queued task, then stops the workers.
+  // Calls shutdown().
   ~ThreadPool();
 
   ThreadPool(const ThreadPool&) = delete;
   ThreadPool& operator=(const ThreadPool&) = delete;
 
+  // Throws std::runtime_error once shutdown has begun.
   void submit(std::function<void()> task);
+
+  // Finishes every queued task, then stops the workers. Safe to call more than
+  // once and from several threads at once: every call returns only when all
+  // tasks are done and all workers have stopped.
+  void shutdown();
 
  private:
   void worker_loop();
-  void stop_and_join();
 
   std::vector<std::thread> workers_;
+  std::mutex join_mutex_;  // held while joining workers_
 
   std::mutex mutex_;  // guards tasks_ and stopping_
   std::condition_variable not_empty_;

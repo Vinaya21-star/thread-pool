@@ -11,6 +11,8 @@
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -118,4 +120,61 @@ TEST(Destructor, FinishesQueuedTasks) {
     gate.count_down();
   }
   EXPECT_EQ(finished, kTasks);
+}
+
+TEST(Shutdown, FinishesQueuedTasks) {
+  constexpr int kTasks = 100;
+  std::atomic<int> finished{0};
+  std::latch gate(1);
+  ThreadPool pool(1);
+  pool.submit([&] { gate.wait(); });
+  for (int i = 0; i < kTasks; ++i) {
+    pool.submit([&] { ++finished; });
+  }
+  gate.count_down();
+  pool.shutdown();
+  EXPECT_EQ(finished, kTasks);
+}
+
+TEST(Shutdown, MakesLaterSubmitsThrow) {
+  ThreadPool pool(2);
+  pool.shutdown();
+  EXPECT_THROW(pool.submit([] {}), std::runtime_error);
+}
+
+TEST(Shutdown, CanBeCalledTwice) {
+  ThreadPool pool(2);
+  pool.shutdown();
+  pool.shutdown();
+}
+
+TEST(Shutdown, CanBeCalledFromSeveralThreadsAtOnce) {
+  constexpr int kCallers = 4;
+  constexpr int kTasks = 100;
+  std::atomic<int> finished{0};
+  std::latch gate(1);
+  ThreadPool pool(2);
+  pool.submit([&] { gate.wait(); });
+  for (int i = 0; i < kTasks; ++i) {
+    pool.submit([&] { ++finished; });
+  }
+
+  std::latch start(kCallers);
+  std::vector<int> seen_by_caller(kCallers);
+  std::vector<std::thread> callers;
+  for (int i = 0; i < kCallers; ++i) {
+    callers.emplace_back([&, i] {
+      start.arrive_and_wait();
+      pool.shutdown();
+      seen_by_caller[i] = finished;
+    });
+  }
+  // Open the gate only once every caller is about to call shutdown.
+  start.wait();
+  gate.count_down();
+  for (std::thread& caller : callers) {
+    caller.join();
+  }
+  // Every call waited for all the tasks, not only the call that came first.
+  EXPECT_EQ(seen_by_caller, std::vector<int>(kCallers, kTasks));
 }

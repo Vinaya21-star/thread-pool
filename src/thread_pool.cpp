@@ -17,27 +17,37 @@ ThreadPool::ThreadPool(std::size_t threads) {
     // The destructor doesn't run for an object that was never fully built, so
     // the workers that did start have to be joined here. They must not outlive
     // the mutex and condition variable they use.
-    stop_and_join();
+    shutdown();
     throw;
   }
 }
 
-ThreadPool::~ThreadPool() { stop_and_join(); }
+ThreadPool::~ThreadPool() { shutdown(); }
 
-void ThreadPool::stop_and_join() {
+void ThreadPool::shutdown() {
   {
     std::lock_guard lock(mutex_);
     stopping_ = true;
   }
   not_empty_.notify_all();
+
+  // A std::thread can be joined only once. The first caller joins them all
+  // while any other caller waits here, then finds nothing left to join. mutex_
+  // can't be used for this, because the workers need it to finish the queue.
+  std::lock_guard join_lock(join_mutex_);
   for (std::thread& worker : workers_) {
-    worker.join();
+    if (worker.joinable()) {
+      worker.join();
+    }
   }
 }
 
 void ThreadPool::submit(std::function<void()> task) {
   {
     std::lock_guard lock(mutex_);
+    if (stopping_) {
+      throw std::runtime_error("submit on a ThreadPool that was shut down");
+    }
     tasks_.push(std::move(task));
   }
   // Notifying after unlocking means the woken worker doesn't immediately block
