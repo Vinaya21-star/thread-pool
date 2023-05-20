@@ -20,7 +20,8 @@ class ThreadPool {
   // joined and the std::system_error is passed on.
   explicit ThreadPool(std::size_t threads);
 
-  // Calls shutdown().
+  // Calls shutdown(). Don't let one of the pool's own tasks destroy it, for
+  // example by dropping the last shared_ptr to it: that ends the program.
   ~ThreadPool();
 
   ThreadPool(const ThreadPool&) = delete;
@@ -42,6 +43,8 @@ class ThreadPool {
   // Finishes every queued task, then stops the workers. Safe to call more than
   // once and from several threads at once: every call returns only when all
   // tasks are done and all workers have stopped.
+  // Throws std::logic_error, and changes nothing, when called from one of this
+  // pool's own tasks: that task would be waiting for itself to finish.
   void shutdown();
 
  private:

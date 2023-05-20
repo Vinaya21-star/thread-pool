@@ -3,6 +3,13 @@
 #include <stdexcept>
 #include <utility>
 
+namespace {
+
+// The pool whose worker is running this code, or null on any other thread.
+thread_local const ThreadPool* current_pool = nullptr;
+
+}  // namespace
+
 ThreadPool::ThreadPool(std::size_t threads) {
   if (threads == 0) {
     throw std::invalid_argument("ThreadPool needs at least one thread");
@@ -25,6 +32,10 @@ ThreadPool::ThreadPool(std::size_t threads) {
 ThreadPool::~ThreadPool() { shutdown(); }
 
 void ThreadPool::shutdown() {
+  // Checked first, so that a refused call leaves the pool running.
+  if (current_pool == this) {
+    throw std::logic_error("ThreadPool::shutdown called from its own task");
+  }
   {
     std::lock_guard lock(mutex_);
     stopping_ = true;
@@ -56,6 +67,7 @@ void ThreadPool::enqueue(std::function<void()> task) {
 }
 
 void ThreadPool::worker_loop() {
+  current_pool = this;
   while (true) {
     // Declared inside the loop so that whatever the task captured is released
     // before this worker goes back to waiting.

@@ -258,3 +258,20 @@ TEST(Shutdown, CanBeCalledFromSeveralThreadsAtOnce) {
   // Every call waited for all the tasks, not only the call that came first.
   EXPECT_EQ(seen_by_caller, std::vector<int>(kCallers, kTasks));
 }
+
+TEST(Shutdown, IsRefusedInsideAPoolsOwnTask) {
+  ThreadPool pool(1);
+  std::future<void> refused = pool.submit([&] { pool.shutdown(); });
+  EXPECT_THROW(refused.get(), std::logic_error);
+  // The refused call left the pool running.
+  EXPECT_EQ(pool.submit([] { return 5; }).get(), 5);
+}
+
+TEST(Shutdown, WorksInsideATaskOfAnotherPool) {
+  std::atomic<bool> finished{false};
+  ThreadPool inner(1);
+  ThreadPool outer(1);
+  inner.submit([&] { finished = true; });
+  outer.submit([&] { inner.shutdown(); }).get();
+  EXPECT_TRUE(finished);
+}
