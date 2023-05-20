@@ -12,6 +12,8 @@
 class ThreadPool {
  public:
   // Throws std::invalid_argument if `threads` is 0: no task would ever run.
+  // If the system can't start one of the threads, the ones already running are
+  // joined and the std::system_error is passed on.
   explicit ThreadPool(std::size_t threads);
 
   // Finishes every queued task, then stops the workers.
@@ -24,6 +26,7 @@ class ThreadPool {
 
  private:
   void worker_loop();
+  void stop_and_join();
 
   std::vector<std::thread> workers_;
 

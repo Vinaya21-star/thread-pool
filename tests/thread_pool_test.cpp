@@ -1,13 +1,79 @@
 #include "thread_pool.h"
 
 #include <gtest/gtest.h>
+#include <pthread.h>
+#include <sys/resource.h>
 
 #include <atomic>
+#include <cstddef>
+#include <fstream>
 #include <latch>
+#include <limits>
 #include <stdexcept>
+#include <system_error>
+
+namespace {
+
+// Leaves the process with room for only a few more threads: it gives each new
+// thread a 1 GiB stack (address space, not real memory) and caps the address
+// space 4.5 GiB above what is in use now. Undone when it goes out of scope.
+class RoomForFourThreads {
+ public:
+  RoomForFourThreads() {
+    pthread_getattr_default_np(&old_attributes_);
+    getrlimit(RLIMIT_AS, &old_limit_);
+
+    pthread_attr_t big_stack;
+    pthread_attr_init(&big_stack);
+    pthread_attr_setstacksize(&big_stack, kGiB);
+    pthread_setattr_default_np(&big_stack);
+    pthread_attr_destroy(&big_stack);
+
+    rlimit limit = old_limit_;
+    limit.rlim_cur = address_space_in_use() + 4 * kGiB + kGiB / 2;
+    setrlimit(RLIMIT_AS, &limit);
+  }
+
+  ~RoomForFourThreads() {
+    setrlimit(RLIMIT_AS, &old_limit_);
+    pthread_setattr_default_np(&old_attributes_);
+    pthread_attr_destroy(&old_attributes_);
+  }
+
+  RoomForFourThreads(const RoomForFourThreads&) = delete;
+  RoomForFourThreads& operator=(const RoomForFourThreads&) = delete;
+
+ private:
+  static constexpr std::size_t kGiB = std::size_t{1} << 30;
+
+  static std::size_t address_space_in_use() {
+    std::size_t pages = 0;
+    std::ifstream("/proc/self/statm") >> pages;
+    return pages * 4096;
+  }
+
+  pthread_attr_t old_attributes_;
+  rlimit old_limit_;
+};
+
+}  // namespace
 
 TEST(Constructor, RejectsZeroThreads) {
   EXPECT_THROW(ThreadPool(0), std::invalid_argument);
+}
+
+TEST(Constructor, RejectsMoreThreadsThanAVectorCanHold) {
+  EXPECT_THROW(ThreadPool(std::numeric_limits<std::size_t>::max()),
+               std::length_error);
+}
+
+TEST(Constructor, JoinsStartedWorkersWhenAThreadCannotStart) {
+  RoomForFourThreads limit;
+  // Two threads do start under the limit, so the failure with eight comes
+  // after some workers are already running.
+  EXPECT_NO_THROW(ThreadPool(2));
+  // Without the join, this hangs or ends the whole program.
+  EXPECT_THROW(ThreadPool(8), std::system_error);
 }
 
 TEST(Submit, RunsEveryTaskExactlyOnce) {

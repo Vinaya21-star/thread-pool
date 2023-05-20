@@ -7,13 +7,24 @@ ThreadPool::ThreadPool(std::size_t threads) {
   if (threads == 0) {
     throw std::invalid_argument("ThreadPool needs at least one thread");
   }
+  // Can throw as well, but no thread is running yet.
   workers_.reserve(threads);
-  for (std::size_t i = 0; i < threads; ++i) {
-    workers_.emplace_back([this] { worker_loop(); });
+  try {
+    for (std::size_t i = 0; i < threads; ++i) {
+      workers_.emplace_back([this] { worker_loop(); });
+    }
+  } catch (...) {
+    // The destructor doesn't run for an object that was never fully built, so
+    // the workers that did start have to be joined here. They must not outlive
+    // the mutex and condition variable they use.
+    stop_and_join();
+    throw;
   }
 }
 
-ThreadPool::~ThreadPool() {
+ThreadPool::~ThreadPool() { stop_and_join(); }
+
+void ThreadPool::stop_and_join() {
   {
     std::lock_guard lock(mutex_);
     stopping_ = true;
