@@ -42,7 +42,7 @@ void ThreadPool::shutdown() {
   }
 }
 
-void ThreadPool::submit(std::function<void()> task) {
+void ThreadPool::enqueue(std::function<void()> task) {
   {
     std::lock_guard lock(mutex_);
     if (stopping_) {

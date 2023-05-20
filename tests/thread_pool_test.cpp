@@ -7,9 +7,12 @@
 #include <atomic>
 #include <cstddef>
 #include <fstream>
+#include <future>
 #include <latch>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -81,15 +84,14 @@ TEST(Constructor, JoinsStartedWorkersWhenAThreadCannotStart) {
 TEST(Submit, RunsEveryTaskExactlyOnce) {
   constexpr int kTasks = 10'000;
   std::atomic<int> counter{0};
-  std::latch all_done(kTasks);
   ThreadPool pool(4);
+  std::vector<std::future<void>> done;
   for (int i = 0; i < kTasks; ++i) {
-    pool.submit([&] {
-      ++counter;
-      all_done.count_down();
-    });
+    done.push_back(pool.submit([&] { ++counter; }));
   }
-  all_done.wait();
+  for (std::future<void>& task : done) {
+    task.get();
+  }
   EXPECT_EQ(counter, kTasks);
 }
 
@@ -103,6 +105,30 @@ TEST(Submit, RunsTasksOnAllWorkersAtOnce) {
     pool.submit([&] { everyone_running.arrive_and_wait(); });
   }
   everyone_running.wait();
+}
+
+TEST(Submit, ReturnsTheResultThroughTheFuture) {
+  ThreadPool pool(2);
+  std::future<std::string> text = pool.submit([] { return std::string("hi"); });
+  std::future<std::unique_ptr<int>> move_only =
+      pool.submit([] { return std::make_unique<int>(7); });
+  EXPECT_EQ(text.get(), "hi");
+  EXPECT_EQ(*move_only.get(), 7);
+}
+
+TEST(Submit, PassesExceptionsToTheCallerAndKeepsWorking) {
+  // With one worker, the later task only runs if that worker survived.
+  ThreadPool pool(1);
+  std::future<int> failing =
+      pool.submit([]() -> int { throw std::out_of_range("no such row"); });
+  std::future<int> later = pool.submit([] { return 5; });
+  try {
+    failing.get();
+    FAIL() << "expected an exception";
+  } catch (const std::out_of_range& error) {
+    EXPECT_STREQ(error.what(), "no such row");
+  }
+  EXPECT_EQ(later.get(), 5);
 }
 
 TEST(Destructor, FinishesQueuedTasks) {
