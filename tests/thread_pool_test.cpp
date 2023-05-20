@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <latch>
 #include <limits>
@@ -15,6 +16,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -114,6 +116,58 @@ TEST(Submit, ReturnsTheResultThroughTheFuture) {
       pool.submit([] { return std::make_unique<int>(7); });
   EXPECT_EQ(text.get(), "hi");
   EXPECT_EQ(*move_only.get(), 7);
+}
+
+int add(int a, int b) { return a + b; }
+
+struct Account {
+  int balance;
+  int balance_after(int deposit) const { return balance + deposit; }
+};
+
+TEST(Submit, PassesArgumentsToFunctionsAndMemberFunctions) {
+  ThreadPool pool(2);
+  EXPECT_EQ(pool.submit(add, 2, 3).get(), 5);
+  EXPECT_EQ(pool.submit(&Account::balance_after, Account{100}, 20).get(), 120);
+}
+
+TEST(Submit, AcceptsMoveOnlyFunctionsAndArguments) {
+  ThreadPool pool(1);
+  auto by_value = [](std::unique_ptr<int> p) { return *p; };
+  EXPECT_EQ(pool.submit(by_value, std::make_unique<int>(7)).get(), 7);
+
+  auto move_only_function = [p = std::make_unique<int>(8)] { return *p; };
+  EXPECT_EQ(pool.submit(std::move(move_only_function)).get(), 8);
+}
+
+TEST(Submit, CopiesArgumentsUnlessWrappedInRef) {
+  std::latch gate(1);
+  ThreadPool pool(1);
+  // Holds the worker, so both variables change before the tasks read them.
+  pool.submit([&] { gate.wait(); });
+
+  int copied = 1;
+  int referenced = 1;
+  auto increment = [](int& value) { return ++value; };
+  std::future<int> from_copy =
+      pool.submit([](int value) { return value; }, copied);
+  std::future<int> from_reference =
+      pool.submit(increment, std::ref(referenced));
+  copied = 10;
+  referenced = 10;
+  gate.count_down();
+
+  EXPECT_EQ(from_copy.get(), 1);
+  EXPECT_EQ(from_reference.get(), 11);
+  EXPECT_EQ(referenced, 11);
+}
+
+TEST(Submit, CanReturnAReference) {
+  int value = 1;
+  ThreadPool pool(1);
+  std::future<int&> result =
+      pool.submit([](int& v) -> int& { return v; }, std::ref(value));
+  EXPECT_EQ(&result.get(), &value);
 }
 
 TEST(Submit, PassesExceptionsToTheCallerAndKeepsWorking) {
