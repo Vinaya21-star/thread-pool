@@ -1,5 +1,7 @@
 #include "thread_pool.h"
 
+#include "latch.h"
+
 #include <gtest/gtest.h>
 #include <pthread.h>
 #include <sys/resource.h>
@@ -9,7 +11,6 @@
 #include <fstream>
 #include <functional>
 #include <future>
-#include <latch>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -101,7 +102,7 @@ TEST(Submit, RunsTasksOnAllWorkersAtOnce) {
   // Each task waits for all the others, so this only finishes if four tasks
   // really are running at the same time.
   constexpr int kThreads = 4;
-  std::latch everyone_running(kThreads);
+  Latch everyone_running(kThreads);
   ThreadPool pool(kThreads);
   for (int i = 0; i < kThreads; ++i) {
     pool.submit([&] { everyone_running.arrive_and_wait(); });
@@ -141,7 +142,7 @@ TEST(Submit, AcceptsMoveOnlyFunctionsAndArguments) {
 }
 
 TEST(Submit, CopiesArgumentsUnlessWrappedInRef) {
-  std::latch gate(1);
+  Latch gate(1);
   ThreadPool pool(1);
   // Holds the worker, so both variables change before the tasks read them.
   pool.submit([&] { gate.wait(); });
@@ -188,7 +189,7 @@ TEST(Submit, PassesExceptionsToTheCallerAndKeepsWorking) {
 TEST(Destructor, FinishesQueuedTasks) {
   constexpr int kTasks = 100;
   std::atomic<int> finished{0};
-  std::latch gate(1);
+  Latch gate(1);
   {
     ThreadPool pool(1);
     // Holds the only worker, so the other tasks are still queued when the
@@ -205,7 +206,7 @@ TEST(Destructor, FinishesQueuedTasks) {
 TEST(Shutdown, FinishesQueuedTasks) {
   constexpr int kTasks = 100;
   std::atomic<int> finished{0};
-  std::latch gate(1);
+  Latch gate(1);
   ThreadPool pool(1);
   pool.submit([&] { gate.wait(); });
   for (int i = 0; i < kTasks; ++i) {
@@ -232,14 +233,14 @@ TEST(Shutdown, CanBeCalledFromSeveralThreadsAtOnce) {
   constexpr int kCallers = 4;
   constexpr int kTasks = 100;
   std::atomic<int> finished{0};
-  std::latch gate(1);
+  Latch gate(1);
   ThreadPool pool(2);
   pool.submit([&] { gate.wait(); });
   for (int i = 0; i < kTasks; ++i) {
     pool.submit([&] { ++finished; });
   }
 
-  std::latch start(kCallers);
+  Latch start(kCallers);
   std::vector<int> seen_by_caller(kCallers);
   std::vector<std::thread> callers;
   for (int i = 0; i < kCallers; ++i) {
