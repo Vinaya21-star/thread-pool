@@ -161,6 +161,23 @@ void bench_thread_creation() {
               threads_ms, us_per_task(threads_ms));
 }
 
+void bench_plain_loop() {
+  std::printf("\n%d tasks of growing size, pool of %d compared with a loop\n",
+              kTinyTasks, kWorkers);
+  for (int steps : {1, 100, 1'000, 10'000}) {
+    const unsigned expected = scramble_in_loop(steps);
+    const double loop_ms = median_ms([steps, expected] {
+      check(scramble_in_loop(steps) == expected, "task size, loop");
+    });
+    const double pool_ms = median_ms([steps, expected] {
+      check(scramble_in_pool(steps) == expected, "task size, pool");
+    });
+    std::printf(
+        "  %7.3f us per task   loop %8.2f ms   pool %8.2f ms   speed-up %7.4f\n",
+        us_per_task(loop_ms), loop_ms, pool_ms, loop_ms / pool_ms);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -169,4 +186,5 @@ int main() {
 #endif
   bench_primes();
   bench_thread_creation();
+  bench_plain_loop();
 }
