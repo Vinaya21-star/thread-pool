@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <functional>
 #include <future>
+#include <numeric>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -91,6 +93,74 @@ void bench_primes() {
   }
 }
 
+constexpr int kTinyTasks = 100'000;
+constexpr int kWorkers = 8;
+
+// Work that takes about `steps` times one nanosecond. noinline keeps the
+// compiler from turning the plain loop into something other than separate calls.
+[[gnu::noinline]] unsigned scramble(unsigned value, int steps) {
+  for (int i = 0; i < steps; ++i) {
+    value = value * 1664525u + 1013904223u;
+  }
+  return value;
+}
+
+unsigned scramble_in_loop(int steps) {
+  unsigned sum = 0;
+  for (int i = 0; i < kTinyTasks; ++i) {
+    sum += scramble(i, steps);
+  }
+  return sum;
+}
+
+unsigned scramble_in_pool(int steps) {
+  ThreadPool pool(kWorkers, 1000);
+  std::vector<std::future<unsigned>> results;
+  results.reserve(kTinyTasks);
+  for (int i = 0; i < kTinyTasks; ++i) {
+    results.push_back(pool.submit(scramble, i, steps));
+  }
+  unsigned sum = 0;
+  for (std::future<unsigned>& result : results) {
+    sum += result.get();
+  }
+  return sum;
+}
+
+// Runs as many threads at a time as the pool has, to keep the comparison fair.
+unsigned scramble_in_new_threads(int steps) {
+  std::vector<unsigned> results(kTinyTasks);
+  for (int first = 0; first < kTinyTasks; first += kWorkers) {
+    const int last = std::min(first + kWorkers, kTinyTasks);
+    std::vector<std::thread> threads;
+    for (int i = first; i < last; ++i) {
+      threads.emplace_back(
+          [&results, i, steps] { results[i] = scramble(i, steps); });
+    }
+    for (std::thread& thread : threads) {
+      thread.join();
+    }
+  }
+  return std::accumulate(results.begin(), results.end(), 0u);
+}
+
+double us_per_task(double ms) { return ms * 1000 / kTinyTasks; }
+
+void bench_thread_creation() {
+  const unsigned expected = scramble_in_loop(1);
+  const double pool_ms = median_ms([expected] {
+    check(scramble_in_pool(1) == expected, "tiny tasks, pool");
+  });
+  const double threads_ms = median_ms([expected] {
+    check(scramble_in_new_threads(1) == expected, "tiny tasks, new threads");
+  });
+  std::printf("\n%d tiny tasks, %d threads at a time\n", kTinyTasks, kWorkers);
+  std::printf("  pool                   %8.1f ms   %6.2f us per task\n",
+              pool_ms, us_per_task(pool_ms));
+  std::printf("  new thread for each    %8.1f ms   %6.2f us per task\n",
+              threads_ms, us_per_task(threads_ms));
+}
+
 }  // namespace
 
 int main() {
@@ -98,4 +168,5 @@ int main() {
   std::puts("Warning: not a Release build, so these numbers mean little.");
 #endif
   bench_primes();
+  bench_thread_creation();
 }
