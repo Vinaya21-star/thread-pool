@@ -38,3 +38,7 @@ target_link_libraries(tests PRIVATE thread_pool GTest::gtest_main)
 include(GoogleTest)
 # A deadlock would otherwise hang the test run forever.
 gtest_discover_tests(tests PROPERTIES TIMEOUT 60)
+
+# Build this with -DCMAKE_BUILD_TYPE=Release and without a sanitizer.
+add_executable(bench bench/thread_pool_bench.cpp)
+target_link_libraries(bench PRIVATE thread_pool)
