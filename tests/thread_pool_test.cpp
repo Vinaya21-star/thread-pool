@@ -6,7 +6,9 @@
 #include <pthread.h>
 #include <sys/resource.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <fstream>
 #include <functional>
@@ -21,6 +23,9 @@
 #include <vector>
 
 namespace {
+
+// Long enough that submit never has to wait, for tests about something else.
+constexpr std::size_t kRoomyQueue = 1000;
 
 // Leaves the process with room for only a few more threads: it gives each new
 // thread a 1 GiB stack (address space, not real memory) and caps the address
@@ -67,11 +72,15 @@ class RoomForFourThreads {
 }  // namespace
 
 TEST(Constructor, RejectsZeroThreads) {
-  EXPECT_THROW(ThreadPool(0), std::invalid_argument);
+  EXPECT_THROW(ThreadPool(0, 1), std::invalid_argument);
+}
+
+TEST(Constructor, RejectsAQueueWithoutRoom) {
+  EXPECT_THROW(ThreadPool(1, 0), std::invalid_argument);
 }
 
 TEST(Constructor, RejectsMoreThreadsThanAVectorCanHold) {
-  EXPECT_THROW(ThreadPool(std::numeric_limits<std::size_t>::max()),
+  EXPECT_THROW(ThreadPool(std::numeric_limits<std::size_t>::max(), 1),
                std::length_error);
 }
 
@@ -79,15 +88,16 @@ TEST(Constructor, JoinsStartedWorkersWhenAThreadCannotStart) {
   RoomForFourThreads limit;
   // Two threads do start under the limit, so the failure with eight comes
   // after some workers are already running.
-  EXPECT_NO_THROW(ThreadPool(2));
+  EXPECT_NO_THROW(ThreadPool(2, 1));
   // Without the join, this hangs or ends the whole program.
-  EXPECT_THROW(ThreadPool(8), std::system_error);
+  EXPECT_THROW(ThreadPool(8, 1), std::system_error);
 }
 
 TEST(Submit, RunsEveryTaskExactlyOnce) {
   constexpr int kTasks = 10'000;
   std::atomic<int> counter{0};
-  ThreadPool pool(4);
+  // A short queue, so that submit often has to wait for space.
+  ThreadPool pool(4, 16);
   std::vector<std::future<void>> done;
   for (int i = 0; i < kTasks; ++i) {
     done.push_back(pool.submit([&] { ++counter; }));
@@ -103,7 +113,7 @@ TEST(Submit, RunsTasksOnAllWorkersAtOnce) {
   // really are running at the same time.
   constexpr int kThreads = 4;
   Latch everyone_running(kThreads);
-  ThreadPool pool(kThreads);
+  ThreadPool pool(kThreads, kRoomyQueue);
   for (int i = 0; i < kThreads; ++i) {
     pool.submit([&] { everyone_running.arrive_and_wait(); });
   }
@@ -111,7 +121,7 @@ TEST(Submit, RunsTasksOnAllWorkersAtOnce) {
 }
 
 TEST(Submit, ReturnsTheResultThroughTheFuture) {
-  ThreadPool pool(2);
+  ThreadPool pool(2, kRoomyQueue);
   std::future<std::string> text = pool.submit([] { return std::string("hi"); });
   std::future<std::unique_ptr<int>> move_only =
       pool.submit([] { return std::make_unique<int>(7); });
@@ -127,13 +137,13 @@ struct Account {
 };
 
 TEST(Submit, PassesArgumentsToFunctionsAndMemberFunctions) {
-  ThreadPool pool(2);
+  ThreadPool pool(2, kRoomyQueue);
   EXPECT_EQ(pool.submit(add, 2, 3).get(), 5);
   EXPECT_EQ(pool.submit(&Account::balance_after, Account{100}, 20).get(), 120);
 }
 
 TEST(Submit, AcceptsMoveOnlyFunctionsAndArguments) {
-  ThreadPool pool(1);
+  ThreadPool pool(1, kRoomyQueue);
   auto by_value = [](std::unique_ptr<int> p) { return *p; };
   EXPECT_EQ(pool.submit(by_value, std::make_unique<int>(7)).get(), 7);
 
@@ -143,7 +153,7 @@ TEST(Submit, AcceptsMoveOnlyFunctionsAndArguments) {
 
 TEST(Submit, CopiesArgumentsUnlessWrappedInRef) {
   Latch gate(1);
-  ThreadPool pool(1);
+  ThreadPool pool(1, kRoomyQueue);
   // Holds the worker, so both variables change before the tasks read them.
   pool.submit([&] { gate.wait(); });
 
@@ -165,7 +175,7 @@ TEST(Submit, CopiesArgumentsUnlessWrappedInRef) {
 
 TEST(Submit, CanReturnAReference) {
   int value = 1;
-  ThreadPool pool(1);
+  ThreadPool pool(1, kRoomyQueue);
   std::future<int&> result =
       pool.submit([](int& v) -> int& { return v; }, std::ref(value));
   EXPECT_EQ(&result.get(), &value);
@@ -173,7 +183,7 @@ TEST(Submit, CanReturnAReference) {
 
 TEST(Submit, PassesExceptionsToTheCallerAndKeepsWorking) {
   // With one worker, the later task only runs if that worker survived.
-  ThreadPool pool(1);
+  ThreadPool pool(1, kRoomyQueue);
   std::future<int> failing =
       pool.submit([]() -> int { throw std::out_of_range("no such row"); });
   std::future<int> later = pool.submit([] { return 5; });
@@ -186,12 +196,70 @@ TEST(Submit, PassesExceptionsToTheCallerAndKeepsWorking) {
   EXPECT_EQ(later.get(), 5);
 }
 
+TEST(QueueLimit, SubmitWaitsWhenTheQueueIsFull) {
+  Latch worker_busy(1);
+  Latch gate(1);
+  ThreadPool pool(1, 2);
+  pool.submit([&] {
+    worker_busy.count_down();
+    gate.wait();
+  });
+  worker_busy.wait();  // so the first task no longer takes up queue space
+  pool.submit([] {});
+  pool.submit([] {});
+
+  std::promise<void> third_accepted;
+  std::future<void> accepted = third_accepted.get_future();
+  std::thread producer([&] {
+    pool.submit([] {});
+    third_accepted.set_value();
+  });
+  // Can't fail by accident on a slow machine: with the gate closed, the queue
+  // never gets space, however long this waits.
+  EXPECT_EQ(accepted.wait_for(std::chrono::milliseconds(50)),
+            std::future_status::timeout);
+  gate.count_down();
+  accepted.wait();
+  producer.join();
+}
+
+TEST(QueueLimit, HoldsWithSeveralProducers) {
+  constexpr int kProducers = 4;
+  constexpr int kTasksEach = 500;
+  constexpr int kLimit = 2;
+  std::atomic<int> submitted{0};
+  std::atomic<int> started{0};
+  std::atomic<int> most_waiting{0};
+  {
+    ThreadPool pool(1, kLimit);
+    std::vector<std::thread> producers;
+    for (int p = 0; p < kProducers; ++p) {
+      producers.emplace_back([&] {
+        for (int i = 0; i < kTasksEach; ++i) {
+          pool.submit([&] {
+            // Only the one worker writes most_waiting.
+            most_waiting = std::max<int>(most_waiting, submitted - started);
+            ++started;
+          });
+          ++submitted;
+        }
+      });
+    }
+    for (std::thread& producer : producers) {
+      producer.join();
+    }
+  }
+  EXPECT_EQ(started, kProducers * kTasksEach);
+  // The tasks in the queue, plus the one that is doing the counting.
+  EXPECT_LE(most_waiting, kLimit + 1);
+}
+
 TEST(Destructor, FinishesQueuedTasks) {
   constexpr int kTasks = 100;
   std::atomic<int> finished{0};
   Latch gate(1);
   {
-    ThreadPool pool(1);
+    ThreadPool pool(1, kRoomyQueue);
     // Holds the only worker, so the other tasks are still queued when the
     // destructor starts.
     pool.submit([&] { gate.wait(); });
@@ -207,7 +275,7 @@ TEST(Shutdown, FinishesQueuedTasks) {
   constexpr int kTasks = 100;
   std::atomic<int> finished{0};
   Latch gate(1);
-  ThreadPool pool(1);
+  ThreadPool pool(1, kRoomyQueue);
   pool.submit([&] { gate.wait(); });
   for (int i = 0; i < kTasks; ++i) {
     pool.submit([&] { ++finished; });
@@ -218,13 +286,13 @@ TEST(Shutdown, FinishesQueuedTasks) {
 }
 
 TEST(Shutdown, MakesLaterSubmitsThrow) {
-  ThreadPool pool(2);
+  ThreadPool pool(2, kRoomyQueue);
   pool.shutdown();
   EXPECT_THROW(pool.submit([] {}), std::runtime_error);
 }
 
 TEST(Shutdown, CanBeCalledTwice) {
-  ThreadPool pool(2);
+  ThreadPool pool(2, kRoomyQueue);
   pool.shutdown();
   pool.shutdown();
 }
@@ -234,7 +302,7 @@ TEST(Shutdown, CanBeCalledFromSeveralThreadsAtOnce) {
   constexpr int kTasks = 100;
   std::atomic<int> finished{0};
   Latch gate(1);
-  ThreadPool pool(2);
+  ThreadPool pool(2, kRoomyQueue);
   pool.submit([&] { gate.wait(); });
   for (int i = 0; i < kTasks; ++i) {
     pool.submit([&] { ++finished; });
@@ -261,7 +329,7 @@ TEST(Shutdown, CanBeCalledFromSeveralThreadsAtOnce) {
 }
 
 TEST(Shutdown, IsRefusedInsideAPoolsOwnTask) {
-  ThreadPool pool(1);
+  ThreadPool pool(1, kRoomyQueue);
   std::future<void> refused = pool.submit([&] { pool.shutdown(); });
   EXPECT_THROW(refused.get(), std::logic_error);
   // The refused call left the pool running.
@@ -270,9 +338,40 @@ TEST(Shutdown, IsRefusedInsideAPoolsOwnTask) {
 
 TEST(Shutdown, WorksInsideATaskOfAnotherPool) {
   std::atomic<bool> finished{false};
-  ThreadPool inner(1);
-  ThreadPool outer(1);
+  ThreadPool inner(1, kRoomyQueue);
+  ThreadPool outer(1, kRoomyQueue);
   inner.submit([&] { finished = true; });
   outer.submit([&] { inner.shutdown(); }).get();
   EXPECT_TRUE(finished);
+}
+
+TEST(Shutdown, WakesASubmitThatIsWaitingForSpace) {
+  Latch worker_busy(1);
+  Latch gate(1);
+  ThreadPool pool(1, 1);
+  pool.submit([&] {
+    worker_busy.count_down();
+    gate.wait();
+  });
+  worker_busy.wait();
+  std::future<int> queued = pool.submit([] { return 5; });
+
+  std::promise<void> producer_done;
+  std::future<void> done = producer_done.get_future();
+  std::thread producer([&] {
+    EXPECT_THROW(pool.submit([] {}), std::runtime_error);
+    producer_done.set_value();
+  });
+  // Gives the producer time to start waiting. The test is also correct if it
+  // doesn't get that far: submit then throws without having waited.
+  EXPECT_EQ(done.wait_for(std::chrono::milliseconds(50)),
+            std::future_status::timeout);
+
+  std::thread stopper([&] { pool.shutdown(); });
+  // The worker is still held, so only shutdown can have ended the wait.
+  done.wait();
+  gate.count_down();
+  producer.join();
+  stopper.join();
+  EXPECT_EQ(queued.get(), 5);
 }

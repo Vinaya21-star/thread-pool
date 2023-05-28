@@ -10,9 +10,13 @@ thread_local const ThreadPool* current_pool = nullptr;
 
 }  // namespace
 
-ThreadPool::ThreadPool(std::size_t threads) {
+ThreadPool::ThreadPool(std::size_t threads, std::size_t max_queue)
+    : max_queue_(max_queue) {
   if (threads == 0) {
     throw std::invalid_argument("ThreadPool needs at least one thread");
+  }
+  if (max_queue == 0) {
+    throw std::invalid_argument("ThreadPool needs room for at least one task");
   }
   // Can throw as well, but no thread is running yet.
   workers_.reserve(threads);
@@ -41,6 +45,7 @@ void ThreadPool::shutdown() {
     stopping_ = true;
   }
   not_empty_.notify_all();
+  not_full_.notify_all();
 
   // A std::thread can be joined only once. The first caller joins them all
   // while any other caller waits here, then finds nothing left to join. mutex_
@@ -55,7 +60,10 @@ void ThreadPool::shutdown() {
 
 void ThreadPool::enqueue(std::function<void()> task) {
   {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
+    not_full_.wait(
+        lock, [this] { return stopping_ || tasks_.size() < max_queue_; });
+    // Checked after the wait, because shutdown may be what ended it.
     if (stopping_) {
       throw std::runtime_error("submit on a ThreadPool that was shut down");
     }
@@ -83,6 +91,7 @@ void ThreadPool::worker_loop() {
       task = std::move(tasks_.front());
       tasks_.pop();
     }
+    not_full_.notify_one();
     // Run without the lock, or only one task could run at a time.
     task();
   }
