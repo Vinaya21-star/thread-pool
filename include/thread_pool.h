@@ -12,25 +12,13 @@
 #include <utility>
 #include <vector>
 
-// A fixed group of threads that run tasks from one shared queue of limited
-// length.
-//
-// Rule for users: a task must not wait for work on its own pool. If every
-// worker waits for the future of a task that is still queued, or waits in
-// submit for space in a full queue, no worker is left to make progress and the
-// pool is deadlocked.
+// A fixed group of threads that run tasks from one shared queue.
 class ThreadPool {
  public:
-  // `max_queue` is how many tasks can wait to be started; running tasks don't
-  // count.
-  //
-  // Throws std::invalid_argument if `threads` is 0, because no task would ever
-  // run, or if `max_queue` is 0. Zero can't mean "no queue", since every task
-  // passes through the queue, and letting it mean "no limit" would make it easy
-  // to lose the memory limit by accident.
+  // Throws std::invalid_argument if `threads` is 0: no task would ever run.
   // If the system can't start one of the threads, the ones already running are
   // joined and the std::system_error is passed on.
-  ThreadPool(std::size_t threads, std::size_t max_queue);
+  explicit ThreadPool(std::size_t threads);
 
   // Calls shutdown(). Don't let one of the pool's own tasks destroy it, for
   // example by dropping the last shared_ptr to it: that ends the program.
@@ -47,8 +35,7 @@ class ThreadPool {
   // does. Wrap an argument in std::ref to pass a reference; the caller then has
   // to keep that object alive until the task is done.
   //
-  // Waits while the queue is full. Throws std::runtime_error once shutdown has
-  // begun, also if it was already waiting for space.
+  // Throws std::runtime_error once shutdown has begun.
   template <typename F, typename... Args>
   auto submit(F&& f, Args&&... args) -> std::future<
       std::invoke_result_t<std::decay_t<F>, std::decay_t<Args>...>>;
@@ -68,10 +55,8 @@ class ThreadPool {
   std::mutex join_mutex_;  // held while joining workers_
 
   std::mutex mutex_;  // guards tasks_ and stopping_
-  std::condition_variable not_empty_;  // workers wait here for a task
-  std::condition_variable not_full_;   // submit waits here for space
+  std::condition_variable not_empty_;
   std::queue<std::function<void()>> tasks_;
-  const std::size_t max_queue_;
   bool stopping_ = false;
 };
 
